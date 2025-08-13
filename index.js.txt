@@ -1,0 +1,613 @@
+import 'dotenv/config';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import {
+  Client,
+  GatewayIntentBits,
+  Partials,
+  PermissionsBitField,
+  ChannelType,
+  EmbedBuilder,
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+} from 'discord.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+// ---------- CONFIG ----------
+const PREFIX = process.env.PREFIX || '?!';
+const TOKEN  = process.env.TOKEN;
+
+// ---------- SIMPLE PERSISTENCE ----------
+const DB_PATH = path.join(__dirname, 'data.json');
+const DEFAULT_DB = {
+  warns: {},          // { guildId: { userId: count } }
+  economy: {},        // { guildId: { userId: { bal, inv: [] } } }
+  shop: {},           // { guildId: [{name,price}] }
+  xp: {},             // { guildId: { userId: { xp, level, lastMsg: timestamp } } }
+  daily: {},          // { guildId: { userId: lastClaimTimestamp } }
+  giveaways: {},      // { guildId: { messageId: { channelId, prize, endAt, entrants: [] } } }
+  tickets: {},        // { guildId: { userId: channelId } }
+  reminders: {}       // { guildId: [ { userId, at, text } ] }
+};
+
+function loadDB() {
+  if (!fs.existsSync(DB_PATH)) fs.writeFileSync(DB_PATH, JSON.stringify(DEFAULT_DB, null, 2));
+  try {
+    const raw = fs.readFileSync(DB_PATH, 'utf8');
+    const parsed = JSON.parse(raw);
+    // ensure all keys
+    for (const k of Object.keys(DEFAULT_DB)) if (!(k in parsed)) parsed[k] = DEFAULT_DB[k];
+    return parsed;
+  } catch {
+    return { ...DEFAULT_DB };
+  }
+}
+let DB = loadDB();
+const saveDB = () => fs.writeFileSync(DB_PATH, JSON.stringify(DB, null, 2));
+
+// ---------- UTIL HELPERS ----------
+const ms = (str) => { // "10s" "5m" "2h" "1d"
+  if (!str) return 0;
+  const m = /^(\d+)\s*(s|m|h|d)?$/i.exec(str.trim());
+  if (!m) return 0;
+  const n = parseInt(m[1], 10);
+  const unit = (m[2] || 's').toLowerCase();
+  return n * (unit === 's' ? 1000 : unit === 'm' ? 60_000 : unit === 'h' ? 3_600_000 : 86_400_000);
+};
+const formatTime = (msVal) => {
+  const s = Math.max(0, Math.floor(msVal/1000));
+  const d = Math.floor(s/86400), h = Math.floor((s%86400)/3600), m = Math.floor((s%3600)/60), sec = s%60;
+  let out = [];
+  if (d) out.push(`${d}d`);
+  if (h) out.push(`${h}h`);
+  if (m) out.push(`${m}m`);
+  if (sec || out.length===0) out.push(`${sec}s`);
+  return out.join(' ');
+};
+const requirePerm = (msg, perm) => {
+  if (!msg.member.permissions.has(perm)) {
+    msg.reply(`❌ You need \`${Object.keys(PermissionsBitField.Flags).find(k=>PermissionsBitField.Flags[k]===perm)}\` permission.`);
+    return false;
+  }
+  return true;
+};
+const getOr = (obj, ...keys) => {
+  let cur = obj;
+  for (const k of keys) {
+    if (!(k in cur)) cur[k] = {};
+    cur = cur[k];
+  }
+  return cur;
+};
+const getUser = async (msg, arg) => {
+  if (!arg) return null;
+  const id = arg.replace(/[<@!>]/g, '');
+  try { return await msg.guild.members.fetch(id); } catch { return null; }
+};
+
+// ---------- CLIENT ----------
+const client = new Client({
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMembers,
+    GatewayIntentBits.GuildModeration,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent
+  ],
+  partials: [Partials.Channel]
+});
+
+// ---------- READY ----------
+client.once('ready', () => {
+  console.log(`Logged in as ${client.user.tag}`);
+  client.user.setActivity(`${PREFIX}help | Ready`);
+  // Giveaway watcher
+  setInterval(checkGiveaways, 5_000);
+  // Reminder watcher
+  setInterval(checkReminders, 5_000);
+});
+
+// ---------- MESSAGE HANDLER ----------
+client.on('messageCreate', async (msg) => {
+  if (!msg.guild || msg.author.bot) return;
+
+  // Leveling XP (cooldown 45s)
+  handleXP(msg).catch(() => {});
+
+  if (!msg.content.startsWith(PREFIX)) return;
+  const args = msg.content.slice(PREFIX.length).trim().split(/ +/);
+  const cmd = (args.shift() || '').toLowerCase();
+
+  try {
+    // ----- HELP -----
+    if (cmd === 'help') return help(msg);
+
+    // ----- MODERATION -----
+    if (cmd === 'ban') return banCmd(msg, args);
+    if (cmd === 'unban') return unbanCmd(msg, args);
+    if (cmd === 'kick') return kickCmd(msg, args);
+    if (cmd === 'mute') return muteCmd(msg, args);
+    if (cmd === 'unmute') return unmuteCmd(msg, args);
+    if (cmd === 'warn') return warnCmd(msg, args);
+    if (cmd === 'clear') return clearCmd(msg, args);
+    if (cmd === 'lock') return lockCmd(msg);
+    if (cmd === 'unlock') return unlockCmd(msg);
+    if (cmd === 'slowmode') return slowmodeCmd(msg, args);
+
+    // ----- UTILITY -----
+    if (cmd === 'ping') return pingCmd(msg);
+    if (cmd === 'userinfo') return userinfoCmd(msg, args);
+    if (cmd === 'serverinfo') return serverinfoCmd(msg);
+    if (cmd === 'avatar') return avatarCmd(msg, args);
+    if (cmd === 'poll') return pollCmd(msg, args);
+    if (cmd === 'remind') return remindCmd(msg, args);
+
+    // ----- ECONOMY -----
+    if (cmd === 'balance' || cmd === 'bal') return balanceCmd(msg, args);
+    if (cmd === 'daily') return dailyCmd(msg);
+    if (cmd === 'pay') return payCmd(msg, args);
+    if (cmd === 'shop') return shopCmd(msg, args);
+    if (cmd === 'buy') return buyCmd(msg, args);
+    if (cmd === 'inventory' || cmd === 'inv') return invCmd(msg, args);
+
+    // ----- LEVELING -----
+    if (cmd === 'rank') return rankCmd(msg, args);
+    if (cmd === 'leaderboard' || cmd === 'lb') return leaderboardCmd(msg);
+
+    // ----- GIVEAWAYS -----
+    if (cmd === 'giveaway') return giveawayCmd(msg, args);
+
+    // ----- TICKETS -----
+    if (cmd === 'ticket-create') return ticketCreateCmd(msg);
+    if (cmd === 'ticket-close') return ticketCloseCmd(msg);
+    if (cmd === 'ticket-add') return ticketAddCmd(msg, args);
+
+    // Unknown
+    return msg.reply(`Unknown command. Try \`${PREFIX}help\`.`);
+  } catch (e) {
+    console.error(e);
+    msg.reply('⚠️ An error occurred while running that command.');
+  }
+});
+
+// ---------- COMMANDS ----------
+async function help(msg) {
+  const embed = new EmbedBuilder()
+    .setTitle('Professional Bot Commands')
+    .setDescription(`Prefix: \`${PREFIX}\`\nType \`${PREFIX}help\` anytime.`)
+    .addFields(
+      { name: 'Moderation', value: '`ban`, `unban`, `kick`, `mute`, `unmute`, `warn`, `clear`, `lock`, `unlock`, `slowmode`' },
+      { name: 'Utility', value: '`ping`, `userinfo`, `serverinfo`, `avatar`, `poll`, `remind`' },
+      { name: 'Economy', value: '`balance/bal`, `daily`, `pay`, `shop`, `buy`, `inventory/inv`' },
+      { name: 'Leveling', value: '`rank`, `leaderboard/lb`' },
+      { name: 'Giveaways', value: '`giveaway start <time> | <prize>`, `giveaway end <messageId>`, `giveaway reroll <messageId>`' },
+      { name: 'Tickets', value: '`ticket-create`, `ticket-close`, `ticket-add <@user>`' },
+    )
+    .setFooter({ text: 'No music or AI images. Built with discord.js v14.' });
+  await msg.channel.send({ embeds: [embed] });
+}
+
+// --- Moderation ---
+async function banCmd(msg, args) {
+  if (!requirePerm(msg, PermissionsBitField.Flags.BanMembers)) return;
+  const member = await getUser(msg, args[0]);
+  const reason = args.slice(1).join(' ') || 'No reason';
+  if (!member) return msg.reply('Provide a valid user: `?!ban @user [reason]`.');
+  if (!member.bannable) return msg.reply('I cannot ban that user.');
+  await member.ban({ reason });
+  msg.channel.send(`🔨 Banned **${member.user.tag}** | Reason: ${reason}`);
+}
+async function unbanCmd(msg, args) {
+  if (!requirePerm(msg, PermissionsBitField.Flags.BanMembers)) return;
+  const id = (args[0] || '').replace(/\D/g,'');
+  if (!id) return msg.reply('Usage: `?!unban <userId>`');
+  try {
+    await msg.guild.bans.remove(id);
+    msg.channel.send(`✅ Unbanned <@${id}>`);
+  } catch {
+    msg.reply('Could not unban. Maybe not banned or invalid ID.');
+  }
+}
+async function kickCmd(msg, args) {
+  if (!requirePerm(msg, PermissionsBitField.Flags.KickMembers)) return;
+  const member = await getUser(msg, args[0]);
+  const reason = args.slice(1).join(' ') || 'No reason';
+  if (!member) return msg.reply('Provide a valid user: `?!kick @user [reason]`.');
+  if (!member.kickable) return msg.reply('I cannot kick that user.');
+  await member.kick(reason);
+  msg.channel.send(`👢 Kicked **${member.user.tag}** | Reason: ${reason}`);
+}
+async function muteCmd(msg, args) {
+  if (!requirePerm(msg, PermissionsBitField.Flags.ModerateMembers)) return;
+  const member = await getUser(msg, args[0]);
+  const dur = ms(args[1] || '10m');
+  const reason = args.slice(2).join(' ') || 'Muted';
+  if (!member) return msg.reply('Usage: `?!mute @user <time> [reason]` e.g. `?!mute @user 10m`');
+  try {
+    await member.timeout(dur, reason);
+    msg.channel.send(`🔇 Muted **${member.user.tag}** for ${formatTime(dur)}.`);
+  } catch {
+    msg.reply('Failed to timeout that member.');
+  }
+}
+async function unmuteCmd(msg) {
+  if (!requirePerm(msg, PermissionsBitField.Flags.ModerateMembers)) return;
+  const member = await getUser(msg, msg.content.split(' ')[1]);
+  if (!member) return msg.reply('Usage: `?!unmute @user`');
+  try {
+    await member.timeout(null);
+    msg.channel.send(`🔉 Unmuted **${member.user.tag}**`);
+  } catch {
+    msg.reply('Failed to unmute.');
+  }
+}
+async function warnCmd(msg, args) {
+  if (!requirePerm(msg, PermissionsBitField.Flags.ModerateMembers)) return;
+  const member = await getUser(msg, args[0]);
+  const reason = args.slice(1).join(' ') || 'No reason';
+  if (!member) return msg.reply('Usage: `?!warn @user [reason]`');
+  const g = getOr(DB.warns, msg.guild.id);
+  g[member.id] = (g[member.id] || 0) + 1;
+  saveDB();
+  msg.channel.send(`⚠️ Warned **${member.user.tag}** (${g[member.id]} total). Reason: ${reason}`);
+}
+async function clearCmd(msg, args) {
+  if (!requirePerm(msg, PermissionsBitField.Flags.ManageMessages)) return;
+  const count = Math.min(100, parseInt(args[0] || '0', 10));
+  if (!count || count < 1) return msg.reply('Usage: `?!clear <1-100>`');
+  await msg.channel.bulkDelete(count, true);
+  msg.channel.send(`🧹 Deleted ${count} messages.`).then(m => setTimeout(()=>m.delete().catch(()=>{}), 3000));
+}
+async function lockCmd(msg) {
+  if (!requirePerm(msg, PermissionsBitField.Flags.ManageChannels)) return;
+  await msg.channel.permissionOverwrites.edit(msg.guild.roles.everyone, { SendMessages: false });
+  msg.channel.send('🔒 Channel locked.');
+}
+async function unlockCmd(msg) {
+  if (!requirePerm(msg, PermissionsBitField.Flags.ManageChannels)) return;
+  await msg.channel.permissionOverwrites.edit(msg.guild.roles.everyone, { SendMessages: true });
+  msg.channel.send('🔓 Channel unlocked.');
+}
+async function slowmodeCmd(msg, args) {
+  if (!requirePerm(msg, PermissionsBitField.Flags.ManageChannels)) return;
+  const seconds = parseInt(args[0] || '0', 10);
+  if (isNaN(seconds) || seconds < 0 || seconds > 21_600) return msg.reply('Usage: `?!slowmode <0-21600>`');
+  await msg.channel.setRateLimitPerUser(seconds);
+  msg.channel.send(`🐢 Slowmode set to ${seconds}s.`);
+}
+
+// --- Utility ---
+async function pingCmd(msg) {
+  const sent = await msg.channel.send('Pinging...');
+  sent.edit(`🏓 Pong! Latency: ${sent.createdTimestamp - msg.createdTimestamp}ms`);
+}
+async function userinfoCmd(msg, args) {
+  const member = (await getUser(msg, args[0])) || msg.member;
+  const e = new EmbedBuilder()
+    .setTitle(`${member.user.tag}`)
+    .setThumbnail(member.user.displayAvatarURL({ size: 256 }))
+    .addFields(
+      { name: 'ID', value: member.id, inline: true },
+      { name: 'Joined Server', value: `<t:${Math.floor(member.joinedTimestamp/1000)}:R>`, inline: true },
+      { name: 'Account Created', value: `<t:${Math.floor(member.user.createdTimestamp/1000)}:R>`, inline: true },
+      { name: 'Roles', value: member.roles.cache.filter(r=>r.id!==msg.guild.id).map(r=>r.toString()).join(' ') || 'None' }
+    );
+  msg.channel.send({ embeds: [e] });
+}
+async function serverinfoCmd(msg) {
+  const g = msg.guild;
+  const e = new EmbedBuilder()
+    .setTitle(`${g.name}`)
+    .setThumbnail(g.iconURL({ size: 256 }))
+    .addFields(
+      { name: 'ID', value: g.id, inline: true },
+      { name: 'Members', value: `${g.memberCount}`, inline: true },
+      { name: 'Created', value: `<t:${Math.floor(g.createdTimestamp/1000)}:F>`, inline: true }
+    );
+  msg.channel.send({ embeds: [e] });
+}
+async function avatarCmd(msg, args) {
+  const member = (await getUser(msg, args[0])) || msg.member;
+  msg.channel.send(member.user.displayAvatarURL({ size: 1024 }));
+}
+async function pollCmd(msg, args) {
+  const text = args.join(' ');
+  if (!text.includes('|')) return msg.reply('Usage: `?!poll Question | Option1 | Option2 [| Option3...]`');
+  const parts = text.split('|').map(s=>s.trim()).filter(Boolean);
+  const question = parts.shift();
+  const emojis = ['1️⃣','2️⃣','3️⃣','4️⃣','5️⃣','6️⃣','7️⃣','8️⃣','9️⃣'];
+  const body = parts.map((p,i)=>`${emojis[i]} ${p}`).join('\n');
+  const e = new EmbedBuilder().setTitle('📊 Poll').setDescription(`**${question}**\n\n${body}`);
+  const m = await msg.channel.send({ embeds: [e] });
+  for (let i=0;i<parts.length && i<emojis.length;i++) await m.react(emojis[i]);
+}
+async function remindCmd(msg, args) {
+  const t = args[0]; const delay = ms(t);
+  if (!t || !delay) return msg.reply('Usage: `?!remind <time> <text>` e.g. `?!remind 10m drink water`');
+  const text = args.slice(1).join(' ') || 'Reminder!';
+  const list = getOr(DB.reminders, msg.guild.id);
+  if (!Array.isArray(list)) DB.reminders[msg.guild.id] = [];
+  DB.reminders[msg.guild.id].push({ userId: msg.author.id, at: Date.now()+delay, text });
+  saveDB();
+  msg.reply(`⏰ I’ll remind you in ${formatTime(delay)}.`);
+}
+
+// --- Economy ---
+function ensureEco(gid, uid) {
+  const g = getOr(DB.economy, gid);
+  if (!g[uid]) g[uid] = { bal: 0, inv: [] };
+  return g[uid];
+}
+async function balanceCmd(msg, args) {
+  const member = (await getUser(msg, args[0])) || msg.member;
+  const eco = ensureEco(msg.guild.id, member.id);
+  msg.reply(`💰 **${member.user.tag}** balance: **${eco.bal}** coins`);
+}
+async function dailyCmd(msg) {
+  const last = getOr(DB.daily, msg.guild.id)[msg.author.id] || 0;
+  const now = Date.now();
+  const cd = 24*60*60*1000;
+  if (now - last < cd) {
+    return msg.reply(`⏳ Come back in ${formatTime(cd - (now - last))} for your next daily.`);
+  }
+  const eco = ensureEco(msg.guild.id, msg.author.id);
+  const reward = 250;
+  eco.bal += reward;
+  getOr(DB.daily, msg.guild.id)[msg.author.id] = now;
+  saveDB();
+  msg.reply(`🎁 Daily claimed: **${reward}** coins! New balance: **${eco.bal}**`);
+}
+async function payCmd(msg, args) {
+  const target = await getUser(msg, args[0]);
+  const amount = parseInt(args[1] || '0', 10);
+  if (!target || isNaN(amount) || amount <= 0) return msg.reply('Usage: `?!pay @user <amount>`');
+  const me = ensureEco(msg.guild.id, msg.author.id);
+  if (me.bal < amount) return msg.reply('Not enough coins.');
+  me.bal -= amount;
+  ensureEco(msg.guild.id, target.id).bal += amount;
+  saveDB();
+  msg.reply(`💸 Paid **${amount}** coins to **${target.user.tag}**.`);
+}
+async function shopCmd(msg, args) {
+  const shop = getOr(DB.shop, msg.guild.id);
+  if (!Array.isArray(shop.items)) shop.items = [
+    { name: 'Bronze Crate', price: 200 },
+    { name: 'Silver Crate', price: 500 },
+    { name: 'Gold Crate', price: 1000 }
+  ];
+  if (args[0] && args[0].toLowerCase() === 'add') {
+    if (!requirePerm(msg, PermissionsBitField.Flags.ManageGuild)) return;
+    const price = parseInt(args.pop() || '0', 10);
+    const name = args.slice(1).join(' ');
+    if (!name || !price) return msg.reply('Usage: `?!shop add <item name> <price>`');
+    shop.items.push({ name, price });
+    saveDB();
+    return msg.reply(`🛒 Added **${name}** for **${price}** coins.`);
+  }
+  const lines = shop.items.map((i, idx)=>`**${idx+1}.** ${i.name} — ${i.price} coins`);
+  msg.channel.send({ embeds: [ new EmbedBuilder().setTitle('🛍️ Shop').setDescription(lines.join('\n')) ] });
+}
+async function buyCmd(msg, args) {
+  const idx = parseInt(args[0] || '0', 10) - 1;
+  const shop = getOr(DB.shop, msg.guild.id);
+  const items = Array.isArray(shop.items) ? shop.items : [];
+  const item = items[idx];
+  if (!item) return msg.reply('Usage: `?!buy <item number>` (see `?!shop`)');
+  const eco = ensureEco(msg.guild.id, msg.author.id);
+  if (eco.bal < item.price) return msg.reply('Not enough coins.');
+  eco.bal -= item.price;
+  eco.inv.push(item.name);
+  saveDB();
+  msg.reply(`✅ Purchased **${item.name}**. Balance: **${eco.bal}**`);
+}
+async function invCmd(msg, args) {
+  const member = (await getUser(msg, args[0])) || msg.member;
+  const eco = ensureEco(msg.guild.id, member.id);
+  msg.channel.send({ embeds: [ new EmbedBuilder().setTitle(`${member.user.tag} Inventory`).setDescription(eco.inv.length? eco.inv.map((x,i)=>`${i+1}. ${x}`).join('\n'):'(empty)') ] });
+}
+
+// --- Leveling ---
+async function handleXP(msg) {
+  const g = getOr(DB.xp, msg.guild.id);
+  const user = g[msg.author.id] || { xp: 0, level: 0, lastMsg: 0 };
+  if (Date.now() - user.lastMsg < 45_000) return; // cooldown
+  const gain = 5 + Math.floor(Math.random()*11); // 5-15
+  user.xp += gain;
+  user.lastMsg = Date.now();
+  const needed = (lvl) => 5 * (lvl ** 2) + 50 * lvl + 100;
+  let leveled = false;
+  while (user.xp >= needed(user.level)) {
+    user.xp -= needed(user.level);
+    user.level++;
+    leveled = true;
+  }
+  g[msg.author.id] = user;
+  saveDB();
+  if (leveled) msg.channel.send(`🎉 **${msg.author.tag}** reached level **${user.level}**!`);
+}
+async function rankCmd(msg, args) {
+  const member = (await getUser(msg, args[0])) || msg.member;
+  const g = getOr(DB.xp, msg.guild.id);
+  const u = g[member.id] || { xp: 0, level: 0 };
+  msg.reply(`🏅 **${member.user.tag}** — Level **${u.level}**, XP **${u.xp}**`);
+}
+async function leaderboardCmd(msg) {
+  const g = getOr(DB.xp, msg.guild.id);
+  const arr = Object.entries(g).map(([uid,d])=>({ uid, level: d.level, xp: d.xp }));
+  arr.sort((a,b)=> (b.level - a.level) || (b.xp - a.xp));
+  const top = arr.slice(0,10);
+  const lines = await Promise.all(top.map(async (e,i)=>{
+    let tag = 'Unknown';
+    try { tag = (await msg.client.users.fetch(e.uid)).tag; } catch {}
+    return `**${i+1}.** ${tag} — L${e.level} (${e.xp}xp)`;
+  }));
+  msg.channel.send({ embeds: [ new EmbedBuilder().setTitle('🏆 Leaderboard (Top 10)').setDescription(lines.join('\n') || '(no data)') ] });
+}
+
+// --- Giveaways ---
+async function giveawayCmd(msg, args) {
+  if (!requirePerm(msg, PermissionsBitField.Flags.ManageGuild)) return;
+  const sub = (args.shift() || '').toLowerCase();
+  if (sub === 'start') {
+    const text = args.join(' ');
+    if (!text.includes('|')) return msg.reply('Usage: `?!giveaway start <time> | <prize>` (e.g., `?!giveaway start 10m | Nitro`)');
+    const [timePart, prizePart] = text.split('|').map(s=>s.trim());
+    const dur = ms(timePart);
+    if (!dur) return msg.reply('Invalid time. Use formats like 30s, 10m, 2h, 1d.');
+    const embed = new EmbedBuilder()
+      .setTitle('🎉 Giveaway')
+      .setDescription(`Prize: **${prizePart}**\nEnds in: **${formatTime(dur)}**\nReact with 🎉 to enter!`)
+      .setFooter({ text: `Hosted by ${msg.author.tag}` })
+      .setTimestamp(Date.now() + dur);
+    const message = await msg.channel.send({ embeds: [embed] });
+    await message.react('🎉');
+    const g = getOr(DB.giveaways, msg.guild.id);
+    g[message.id] = { channelId: msg.channel.id, prize: prizePart, endAt: Date.now()+dur, entrants: [] };
+    saveDB();
+    msg.reply('Giveaway started!');
+  } else if (sub === 'end') {
+    const id = args[0];
+    if (!id) return msg.reply('Usage: `?!giveaway end <messageId>`');
+    await finishGiveaway(msg.guild.id, id, true, msg.channel);
+  } else if (sub === 'reroll') {
+    const id = args[0];
+    if (!id) return msg.reply('Usage: `?!giveaway reroll <messageId>`');
+    await rerollGiveaway(msg.guild.id, id, msg.channel);
+  } else {
+    msg.reply('Usage: `?!giveaway start ...`, `?!giveaway end <messageId>`, `?!giveaway reroll <messageId>`');
+  }
+}
+async function checkGiveaways() {
+  for (const gid of Object.keys(DB.giveaways)) {
+    const g = DB.giveaways[gid];
+    for (const mid of Object.keys(g)) {
+      const data = g[mid];
+      if (Date.now() >= data.endAt) {
+        const guild = client.guilds.cache.get(gid);
+        if (!guild) continue;
+        const ch = guild.channels.cache.get(data.channelId);
+        await finishGiveaway(gid, mid, false, ch).catch(()=>{});
+      }
+    }
+  }
+}
+async function finishGiveaway(gid, mid, manual, channel) {
+  const g = DB.giveaways[gid];
+  if (!g || !g[mid]) return;
+  const data = g[mid];
+  try {
+    const ch = channel || await client.channels.fetch(data.channelId);
+    const msg = await ch.messages.fetch(mid);
+    const react = msg.reactions.cache.get('🎉');
+    let users = [];
+    if (react) {
+      const coll = await react.users.fetch();
+      users = coll.filter(u=>!u.bot).map(u=>u.id);
+    }
+    if (users.length === 0) {
+      await ch.send(`🎉 Giveaway ended for **${data.prize}** — no valid entrants.`);
+    } else {
+      const winner = users[Math.floor(Math.random()*users.length)];
+      await ch.send(`🎉 **Winner:** <@${winner}> — Prize: **${data.prize}** (message ${mid})`);
+    }
+  } catch {}
+  delete DB.giveaways[gid][mid];
+  saveDB();
+  if (manual && channel) channel.send('Giveaway ended.');
+}
+async function rerollGiveaway(gid, mid, channel) {
+  // For simplicity: reroll among recent reactions again
+  const g = DB.giveaways[gid];
+  if (!g) return channel.send('No data for that giveaway.');
+  try {
+    const data = g[mid];
+    const ch = await client.channels.fetch(data.channelId);
+    const msg = await ch.messages.fetch(mid);
+    const react = msg.reactions.cache.get('🎉');
+    if (!react) return channel.send('No entrants.');
+    const users = (await react.users.fetch()).filter(u=>!u.bot).map(u=>u.id);
+    if (!users.length) return channel.send('No entrants.');
+    const winner = users[Math.floor(Math.random()*users.length)];
+    channel.send(`🔁 Rerolled! New winner: <@${winner}> — Prize: **${data.prize}**`);
+  } catch {
+    channel.send('Could not reroll that giveaway.');
+  }
+}
+
+// --- Tickets ---
+async function ensureTicketCategory(guild) {
+  let cat = guild.channels.cache.find(c => c.type === ChannelType.GuildCategory && c.name.toLowerCase().includes('tickets'));
+  if (!cat) {
+    cat = await guild.channels.create({ name: 'TICKETS', type: ChannelType.GuildCategory });
+  }
+  return cat;
+}
+async function ticketCreateCmd(msg) {
+  const cat = await ensureTicketCategory(msg.guild);
+  const existing = getOr(DB.tickets, msg.guild.id)[msg.author.id];
+  if (existing && msg.guild.channels.cache.get(existing)) return msg.reply('You already have an open ticket.');
+  const ch = await msg.guild.channels.create({
+    name: `ticket-${msg.author.username}`.slice(0, 20),
+    type: ChannelType.GuildText,
+    parent: cat.id,
+    permissionOverwrites: [
+      { id: msg.guild.roles.everyone, deny: [PermissionsBitField.Flags.ViewChannel] },
+      { id: msg.author.id, allow: [PermissionsBitField.Flags.ViewChannel, PermissionsBitField.Flags.SendMessages] },
+      { id: client.user.id, allow: [PermissionsBitField.Flags.ViewChannel, PermissionsBitField.Flags.SendMessages, PermissionsBitField.Flags.ManageChannels] }
+    ]
+  });
+  getOr(DB.tickets, msg.guild.id)[msg.author.id] = ch.id;
+  saveDB();
+  ch.send(`🎫 Ticket created for <@${msg.author.id}>. Use \`${PREFIX}ticket-close\` to close.`);
+  msg.reply(`Ticket created: ${ch}`);
+}
+async function ticketCloseCmd(msg) {
+  const t = getOr(DB.tickets, msg.guild.id)[msg.author.id];
+  const ch = t ? msg.guild.channels.cache.get(t) : null;
+  if (!ch || ch.id !== msg.channel.id) return msg.reply('Use this inside your ticket channel.');
+  await ch.send('Closing ticket in 3 seconds...');
+  setTimeout(async () => {
+    try { await ch.delete(); } catch {}
+  }, 3000);
+  delete DB.tickets[msg.guild.id][msg.author.id];
+  saveDB();
+}
+async function ticketAddCmd(msg, args) {
+  const t = getOr(DB.tickets, msg.guild.id)[msg.author.id];
+  if (!t || msg.channel.id !== t) return msg.reply('Use this inside your own ticket channel.');
+  const member = await getUser(msg, args[0]);
+  if (!member) return msg.reply('Usage: `?!ticket-add @user`');
+  await msg.channel.permissionOverwrites.edit(member.id, { ViewChannel: true, SendMessages: true });
+  msg.reply(`Added ${member.user.tag} to the ticket.`);
+}
+
+// --- Reminders tick ---
+async function checkReminders() {
+  for (const gid of Object.keys(DB.reminders)) {
+    const arr = DB.reminders[gid];
+    if (!Array.isArray(arr)) { DB.reminders[gid] = []; continue; }
+    const due = arr.filter(r => Date.now() >= r.at);
+    if (due.length) {
+      const guild = client.guilds.cache.get(gid);
+      for (const r of due) {
+        try {
+          const user = await client.users.fetch(r.userId);
+          await user.send(`⏰ Reminder: ${r.text}`);
+        } catch {}
+      }
+      DB.reminders[gid] = arr.filter(r => Date.now() < r.at);
+      saveDB();
+    }
+  }
+}
+
+// ---------- LOGIN ----------
+if (!TOKEN) {
+  console.error('Missing TOKEN in .env');
+  process.exit(1);
+}
+client.login(TOKEN);
